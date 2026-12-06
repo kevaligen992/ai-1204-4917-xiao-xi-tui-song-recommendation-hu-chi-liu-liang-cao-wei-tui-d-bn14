@@ -19,6 +19,13 @@ from push_ab_governor.holdout_cohort_vault.service import HoldoutCohortVaultServ
 from push_ab_governor.mutex_overlap_auditor.contracts import SlotClaim
 from push_ab_governor.mutex_overlap_auditor.service import MutexOverlapAuditorService
 from push_ab_governor.push_exp_journal.service import PushExpJournalService
+from push_ab_governor.slot_borrow_broker.adjudicator import DeliveryBacklog
+from push_ab_governor.slot_borrow_broker.contracts import (
+    BorrowApplication,
+    BorrowConstraintConfig,
+    SendWindow,
+)
+from push_ab_governor.slot_borrow_broker.service import SlotBorrowBrokerService
 from push_ab_governor.slot_budget_allocator.contracts import SlotDemand
 from push_ab_governor.slot_budget_allocator.service import SlotBudgetAllocatorService
 from push_ab_governor.traffic_freeze_switch.service import TrafficFreezeSwitchService
@@ -361,6 +368,17 @@ def build_parser() -> argparse.ArgumentParser:
     p_jrn.add_argument("--domain", default="push_global_mutex_v1", help="Mutex domain identifier")
     p_jrn.add_argument("--export", default=None, help="Optional atomic JSON export path")
 
+    p_borrow = sub.add_parser(
+        "borrow", help="Adjudicate a slot borrow application and print the re-readable receipt"
+    )
+    p_borrow.add_argument("--db-path", required=True, help="SQLite WAL database path")
+    p_borrow.add_argument("--application", required=True, help="Path to borrow application JSON file")
+    p_borrow.add_argument(
+        "--activate-due",
+        action="store_true",
+        help="After adjudication, activate deferred handoffs whose settlement window has opened",
+    )
+
     return parser
 
 
@@ -443,6 +461,65 @@ def main(argv: Sequence[str] | None = None) -> int:
             exported_path = str(journal_svc.export_journal_atomic(entry, args.export))
         store.close()
         payload = {"journal": entry.to_dict(), "exported_path": exported_path}
+    elif args.command == "borrow":
+        borrow_doc = _load_json(Path(args.application))
+        store = MutexWalStore(args.db_path)
+        allocator = SlotBudgetAllocatorService(store)
+        broker = SlotBorrowBrokerService(store, allocator, MutexOverlapAuditorService())
+
+        window_cfg = borrow_doc["send_window"]
+        application = BorrowApplication(
+            domain_id=str(borrow_doc["domain_id"]),
+            application_id=str(borrow_doc["application_id"]),
+            requested_base_version=int(borrow_doc["requested_base_version"]),
+            lender_experiment_id=str(borrow_doc["lender_experiment_id"]),
+            borrower_experiment_id=str(borrow_doc["borrower_experiment_id"]),
+            donor_low=int(borrow_doc["donor_low"]),
+            donor_high=int(borrow_doc["donor_high"]),
+            send_window=SendWindow(
+                window_start_ts=float(window_cfg["window_start_ts"]),
+                window_end_ts=float(window_cfg["window_end_ts"]),
+            ),
+            handoff_cutoff_ts=float(borrow_doc["handoff_cutoff_ts"]),
+            lender_low=int(borrow_doc["lender_low"]) if borrow_doc.get("lender_low") is not None else None,
+            lender_high=int(borrow_doc["lender_high"]) if borrow_doc.get("lender_high") is not None else None,
+        )
+        backlog_cfg = borrow_doc.get("backlog") or {}
+        backlog = DeliveryBacklog(
+            legacy_pending_deliveries=int(backlog_cfg.get("legacy_pending_deliveries", 0)),
+            reassignable_legacy_deliveries=int(backlog_cfg.get("reassignable_legacy_deliveries", 0)),
+        )
+        constraint_cfg = borrow_doc.get("constraints") or {}
+        config = BorrowConstraintConfig(
+            min_handoff_lead_seconds=float(constraint_cfg.get("min_handoff_lead_seconds", 0.0)),
+            allow_legacy_reassign=bool(constraint_cfg.get("allow_legacy_reassign", True)),
+        )
+        as_of = borrow_doc.get("as_of_ts")
+        result = broker.submit_application(
+            application,
+            backlog=backlog,
+            config=config,
+            as_of_ts=float(as_of) if as_of is not None else None,
+        )
+        payload = {
+            "result": result.to_dict(),
+            "readback": broker.read_back(application.domain_id, application.application_id),
+        }
+        if args.activate_due:
+            activation_as_of = borrow_doc.get("activate_as_of_ts", borrow_doc.get("as_of_ts"))
+            activated = broker.activate_due_handoffs(
+                application.domain_id,
+                as_of_ts=float(activation_as_of) if activation_as_of is not None else None,
+                config=config,
+            )
+            payload["activation"] = {
+                "activated": [r.to_dict() for r in activated],
+                "count": len(activated),
+            }
+            payload["readback_after_activation"] = broker.read_back(
+                application.domain_id, application.application_id
+            )
+        store.close()
     else:
         parser.error(f"unknown command: {args.command}")
         return 2

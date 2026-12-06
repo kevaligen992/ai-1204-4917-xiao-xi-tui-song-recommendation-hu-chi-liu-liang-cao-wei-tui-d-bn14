@@ -11,6 +11,11 @@ from typing import Any
 from urllib.parse import parse_qs, urlparse
 
 from push_ab_governor.core.mutex_wal_db import (
+    BorrowIdempotencyConflictError,
+    BorrowInvariantError,
+    BorrowScopeConflictError,
+    BorrowValidationError,
+    BorrowVersionConflictError,
     FreezeStateError,
     GovernorError,
     GuardrailValidationError,
@@ -26,6 +31,13 @@ from push_ab_governor.holdout_cohort_vault.service import HoldoutCohortVaultServ
 from push_ab_governor.mutex_overlap_auditor.contracts import SlotClaim
 from push_ab_governor.mutex_overlap_auditor.service import MutexOverlapAuditorService
 from push_ab_governor.push_exp_journal.service import PushExpJournalService
+from push_ab_governor.slot_borrow_broker.adjudicator import DeliveryBacklog
+from push_ab_governor.slot_borrow_broker.contracts import (
+    BorrowApplication,
+    BorrowConstraintConfig,
+    SendWindow,
+)
+from push_ab_governor.slot_borrow_broker.service import SlotBorrowBrokerService
 from push_ab_governor.slot_budget_allocator.contracts import SlotDemand
 from push_ab_governor.slot_budget_allocator.service import SlotBudgetAllocatorService
 from push_ab_governor.traffic_freeze_switch.service import TrafficFreezeSwitchService
@@ -38,6 +50,9 @@ REGISTERED_ROUTES: tuple[dict[str, str], ...] = (
     {"method": "GET", "path": "/routes", "summary": "Registered governance HTTP endpoints"},
     {"method": "POST", "path": "/api/v1/slots/allocate", "summary": "Commit Hamilton slot plan with optimistic lock"},
     {"method": "POST", "path": "/api/v1/mutex/audit", "summary": "Audit half-open slot claims and arbitrate priorities"},
+    {"method": "POST", "path": "/api/v1/borrow/apply", "summary": "Adjudicate and apply a window-aware slot borrow application"},
+    {"method": "POST", "path": "/api/v1/borrow/activate-due", "summary": "Activate deferred borrow handoffs after settlement"},
+    {"method": "GET", "path": "/api/v1/borrow/readback", "summary": "Re-read a persisted borrow record against the current plan"},
     {"method": "POST", "path": "/api/v1/holdout/route", "summary": "Route user with holdout protection and cache validation"},
     {"method": "POST", "path": "/api/v1/guardrails/aggregate", "summary": "Aggregate point-in-time push guardrail metrics"},
     {"method": "POST", "path": "/api/v1/tripwire/evaluate", "summary": "Evaluate guardrail breach via two-proportion Z-test"},
@@ -49,9 +64,14 @@ ERROR_STATUS_MAP: dict[type[GovernorError], int] = {
     OptimisticLockError: 409,
     SlotOverlapError: 409,
     FreezeStateError: 409,
+    BorrowVersionConflictError: 409,
+    BorrowIdempotencyConflictError: 409,
+    BorrowScopeConflictError: 409,
+    BorrowInvariantError: 409,
     InvalidSlotRangeError: 400,
     HoldoutViolationError: 400,
     GuardrailValidationError: 400,
+    BorrowValidationError: 400,
 }
 
 
@@ -68,6 +88,7 @@ class GovernorApplication:
             default_welford_eps=float(self.policy["guardrail_thresholds"]["welford_eps"])
         )
         self.tripwire = TripwireEvaluatorService.from_policy_dict(self.policy)
+        self.borrower = SlotBorrowBrokerService(self.store, self.allocator, self.auditor)
         self.freezer = TrafficFreezeSwitchService(
             self.store,
             self.allocator,
@@ -104,6 +125,16 @@ class GovernorApplication:
                 return 200, self._handle_allocate(body)
             if verb == "POST" and route == "/api/v1/mutex/audit":
                 return 200, self._handle_mutex_audit(body)
+            if verb == "POST" and route == "/api/v1/borrow/apply":
+                return 200, self._handle_borrow_apply(body)
+            if verb == "POST" and route == "/api/v1/borrow/activate-due":
+                return 200, self._handle_borrow_activate_due(body)
+            if verb == "GET" and route == "/api/v1/borrow/readback":
+                domain_id = query.get("domain_id") or str(self.policy["domain_id"])
+                application_id = query.get("application_id")
+                if not application_id:
+                    raise BorrowValidationError("application_id query parameter is required")
+                return 200, self.borrower.read_back(domain_id, application_id)
             if verb == "POST" and route == "/api/v1/holdout/route":
                 return 200, self._handle_holdout_route(body)
             if verb == "POST" and route == "/api/v1/guardrails/aggregate":
@@ -195,6 +226,59 @@ class GovernorApplication:
             strict_reject=strict_reject,
         )
         return summary.to_dict()
+
+    def _handle_borrow_apply(self, body: dict[str, Any]) -> dict[str, Any]:
+        domain_id = str(body.get("domain_id", self.policy["domain_id"]))
+        window_cfg = body.get("send_window") or {}
+        application = BorrowApplication(
+            domain_id=domain_id,
+            application_id=str(body["application_id"]),
+            requested_base_version=int(body["requested_base_version"]),
+            lender_experiment_id=str(body["lender_experiment_id"]),
+            borrower_experiment_id=str(body["borrower_experiment_id"]),
+            donor_low=int(body["donor_low"]),
+            donor_high=int(body["donor_high"]),
+            send_window=SendWindow(
+                window_start_ts=float(window_cfg["window_start_ts"]),
+                window_end_ts=float(window_cfg["window_end_ts"]),
+            ),
+            handoff_cutoff_ts=float(body["handoff_cutoff_ts"]),
+            lender_low=int(body["lender_low"]) if body.get("lender_low") is not None else None,
+            lender_high=int(body["lender_high"]) if body.get("lender_high") is not None else None,
+        )
+        backlog_cfg = body.get("backlog") or {}
+        backlog = DeliveryBacklog(
+            legacy_pending_deliveries=int(backlog_cfg.get("legacy_pending_deliveries", 0)),
+            reassignable_legacy_deliveries=int(
+                backlog_cfg.get("reassignable_legacy_deliveries", 0)
+            ),
+        )
+        constraint_cfg = body.get("constraints") or {}
+        config = BorrowConstraintConfig(
+            min_handoff_lead_seconds=float(constraint_cfg.get("min_handoff_lead_seconds", 0.0)),
+            allow_legacy_reassign=bool(constraint_cfg.get("allow_legacy_reassign", True)),
+        )
+        as_of = body.get("as_of_ts")
+        result = self.borrower.submit_application(
+            application,
+            backlog=backlog,
+            config=config,
+            as_of_ts=float(as_of) if as_of is not None else None,
+        )
+        return result.to_dict()
+
+    def _handle_borrow_activate_due(self, body: dict[str, Any]) -> dict[str, Any]:
+        domain_id = str(body.get("domain_id", self.policy["domain_id"]))
+        as_of = body.get("as_of_ts")
+        results = self.borrower.activate_due_handoffs(
+            domain_id,
+            as_of_ts=float(as_of) if as_of is not None else None,
+        )
+        return {
+            "domain_id": domain_id,
+            "activated": [r.to_dict() for r in results],
+            "count": len(results),
+        }
 
     def _handle_holdout_route(self, body: dict[str, Any]) -> dict[str, Any]:
         domain_id = str(body.get("domain_id", self.policy["domain_id"]))

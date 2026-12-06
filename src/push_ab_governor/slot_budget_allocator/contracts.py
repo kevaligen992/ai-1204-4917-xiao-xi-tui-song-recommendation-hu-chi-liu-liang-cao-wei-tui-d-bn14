@@ -134,7 +134,6 @@ class AllocationSnapshot:
 @dataclass(frozen=True)
 class ReclamationReceipt:
     """Receipt returned when an experiment's slots are reclaimed upon circuit-breaker freeze."""
-
     domain_id: str
     experiment_id: str
     reclaimed_slots: int
@@ -152,4 +151,38 @@ class ReclamationReceipt:
             "new_version": self.new_version,
             "new_plan_digest": self.new_plan_digest,
             "remaining_free_slots": self.remaining_free_slots,
+        }
+
+
+@dataclass(frozen=True)
+class SlotTransferReceipt:
+    """Receipt returned when a contiguous donor segment moves from a lender band to a borrower."""
+
+    domain_id: str
+    lender_experiment_id: str
+    borrower_experiment_id: str
+    donor_low: int
+    donor_high: int
+    moved_slots: int
+    previous_version: int
+    new_version: int
+    new_plan_digest: str
+    lender_band: SlotBand
+    borrower_band: SlotBand
+    free_slots: int
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "domain_id": self.domain_id,
+            "lender_experiment_id": self.lender_experiment_id,
+            "borrower_experiment_id": self.borrower_experiment_id,
+            "donor_low": self.donor_low,
+            "donor_high": self.donor_high,
+            "moved_slots": self.moved_slots,
+            "previous_version": self.previous_version,
+            "new_version": self.new_version,
+            "new_plan_digest": self.new_plan_digest,
+            "lender_band": self.lender_band.to_dict(),
+            "borrower_band": self.borrower_band.to_dict(),
+            "free_slots": self.free_slots,
         }

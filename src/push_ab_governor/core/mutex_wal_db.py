@@ -60,6 +60,36 @@ class FreezeStateError(GovernorError):
     error_code = "INVALID_FREEZE_TRANSITION"
 
 
+class BorrowValidationError(GovernorError):
+    """Raised when a slot borrowing application is structurally invalid."""
+
+    error_code = "BORROW_VALIDATION_ERROR"
+
+
+class BorrowVersionConflictError(GovernorError):
+    """Raised when a borrow record targets a base plan version that is no longer current."""
+
+    error_code = "BORROW_VERSION_CONFLICT"
+
+
+class BorrowIdempotencyConflictError(GovernorError):
+    """Raised when the same application_id is reused with a different payload."""
+
+    error_code = "BORROW_IDEMPOTENCY_CONFLICT"
+
+
+class BorrowScopeConflictError(GovernorError):
+    """Raised when neither immediate nor deferred execution is safe inside the send window."""
+
+    error_code = "BORROW_SCOPE_WINDOW_CONFLICT"
+
+
+class BorrowInvariantError(GovernorError):
+    """Raised when a post-transfer slot/routing invariant would be violated."""
+
+    error_code = "BORROW_INVARIANT_VIOLATION"
+
+
 SCHEMA_SQL = """
 CREATE TABLE IF NOT EXISTS slot_plans (
     domain_id TEXT PRIMARY KEY,
@@ -145,6 +175,44 @@ CREATE TABLE IF NOT EXISTS governance_journals (
     cache_aligned INTEGER NOT NULL,
     payload_json TEXT NOT NULL,
     created_at REAL NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS borrow_applications (
+    domain_id TEXT NOT NULL,
+    application_id TEXT NOT NULL,
+    request_digest TEXT NOT NULL,
+    requested_base_version INTEGER NOT NULL,
+    lender_experiment_id TEXT NOT NULL,
+    borrower_experiment_id TEXT NOT NULL,
+    lender_low INTEGER NOT NULL,
+    lender_high INTEGER NOT NULL,
+    donor_low INTEGER NOT NULL,
+    donor_high INTEGER NOT NULL,
+    slot_count INTEGER NOT NULL,
+    handoff_cutoff_ts REAL NOT NULL,
+    send_window_start_ts REAL NOT NULL,
+    send_window_end_ts REAL NOT NULL,
+    status TEXT NOT NULL,
+    target_plan_version INTEGER NOT NULL,
+    base_plan_digest TEXT NOT NULL,
+    previous_lender_low INTEGER NOT NULL,
+    previous_lender_high INTEGER NOT NULL,
+    previous_borrower_low INTEGER NOT NULL,
+    previous_borrower_high INTEGER NOT NULL,
+    receipt_json TEXT NOT NULL,
+    created_at REAL NOT NULL,
+    PRIMARY KEY (domain_id, application_id)
+);
+
+CREATE TABLE IF NOT EXISTS borrow_replay_log (
+    event_id INTEGER PRIMARY KEY AUTOINCREMENT,
+    domain_id TEXT NOT NULL,
+    application_id TEXT NOT NULL,
+    request_digest TEXT NOT NULL,
+    disposition TEXT NOT NULL,
+    effective_plan_version INTEGER NOT NULL,
+    observed_base_version INTEGER NOT NULL,
+    recorded_at REAL NOT NULL
 );
 """
 

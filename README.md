@@ -17,6 +17,7 @@
 5. **`tripwire_evaluator`**：执行双比例单侧上尾 Z 检验与最小样本门槛核验，判定实验是否触及退订率或投诉率熔断线。
 6. **`traffic_freeze_switch`**：维护熔断止损状态机，冻结越界实验、回收流量槽位回退基线策略并落盘止损工单。
 7. **`push_exp_journal`**：跨模块核验 `allocated + holdout + free == total_slots` 槽位守恒、零重叠与缓存摘要一致性，并原子导出 JSON 治理台账。
+8. **`slot_borrow_broker`**：从既有排槽、用户去向与治理台账入口接收实验间「借出方 → 借入方」槽位借用申请，按可改派范围与截止窗口裁定立即生效或送达结清后延迟生效，并保证迟到旧版本重放不改写新排槽、同一申请重试不重复划拨。
 
 ## 快速运行（Python 3.11 纯标准库）
 
@@ -43,6 +44,7 @@ PYTHONPATH=src python3 -m push_ab_governor.api --host 0.0.0.0 --port 8000
 - `python3 -m push_ab_governor.cli allocate --plan sample_data/initial_slot_plan.json`：按权重执行最大余额法槽位分配。
 - `python3 -m push_ab_governor.cli evaluate --stream sample_data/breach_guardrail_stream.json --cutoff 1733300000`：聚合护栏事件并执行熔断统计检验。
 - `python3 -m push_ab_governor.cli journal --db-path /tmp/push_governor.db --export /tmp/journal.json`：对当前治理库执行守恒对账并原子导出 JSON。
+- `python3 -m push_ab_governor.cli borrow --db-path /tmp/push_governor.db --application sample_data/borrow_application.json`：裁定一次借出方 → 借入方槽位借用申请并输出可按新版本回读的借用结果；追加 `--activate-due` 可在送达结清后立即落地延迟借用。
 
 ## HTTP API 端点
 
@@ -52,6 +54,9 @@ PYTHONPATH=src python3 -m push_ab_governor.api --host 0.0.0.0 --port 8000
 | `GET` | `/routes` | 返回全部已注册路由与契约说明 |
 | `POST` | `/api/v1/slots/allocate` | 提交权重方案并执行守恒分配与乐观锁落盘 |
 | `POST` | `/api/v1/mutex/audit` | 校验槽位区间重叠并按显式优先级裁决 |
+| `POST` | `/api/v1/borrow/apply` | 裁定槽位借用申请，按可改派范围与截止窗口决定立即/延迟生效并回写回执 |
+| `POST` | `/api/v1/borrow/activate-due` | 送达结清后落地到期的延迟借用；窗口已过则过期且不触碰排槽 |
+| `GET` | `/api/v1/borrow/readback` | 按当前排槽版本回读借用记录，标记是否仍然生效 |
 | `POST` | `/api/v1/holdout/route` | 查询用户分桶与 Holdout 保护结果（带缓存失效校验） |
 | `POST` | `/api/v1/guardrails/aggregate` | 聚合防穿越退订/投诉指标与 Welford 统计量 |
 | `POST` | `/api/v1/tripwire/evaluate` | 对聚合指标执行熔断统计检验 |

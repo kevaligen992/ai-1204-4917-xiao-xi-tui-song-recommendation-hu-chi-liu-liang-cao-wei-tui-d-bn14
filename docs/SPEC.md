@@ -13,10 +13,26 @@ M1 slot_budget_allocator ◄── M2 mutex_overlap_auditor (contracts)
           │                                                    ▼ (contracts)
           │                                               M4 unsub_guardrail_agg
           │
-          └────────────────── M7 push_exp_journal (仅引用 M1..M6 的 contracts)
+          ├────────────────── M7 push_exp_journal (仅引用 M1..M6 的 contracts)
+          │
+          └────────────────── M8 slot_borrow_broker (引用 M1 service / M2 service)
 ```
 
 跨模块导入仅允许经由目标模块的公开门面（`__init__.py`、`contracts.py`、`service.py`），禁止穿透内部引擎文件。
+
+### 1.1 M8 实验间槽位借用（`slot_borrow_broker`）
+
+M8 从既有的槽位排布（M1）、用户去向（M3）与治理台账入口（M7/HTTP）接收一次「借出方 → 借入方」的连续槽位借用申请，并交出可按新版本回读的借用结果。核心不变量与裁定规则：
+
+1. **借用是连续边界的等量转移**：仅当借出方与借入方半开区间共享一条边界时，可将借出方紧贴该边界的一段 `[donor_low, donor_high)` 整体并入借入方；转移前后 `allocated + holdout + free == total_slots` 恒成立，全域分配总量不变。禁止借出方与借入方区间重叠导致的「同一用户同时落入双方去向」。
+2. **可改派范围裁定**：设旧版本排队触达数为 `L`、仍可安全改派数为 `R`，立即改版会落空 `L - R` 条；若 `L - R > 0`，立即生效被禁止（`legacy_reassign_forbidden = true`），只能等待送达结清后转（`EFFECTIVE_DEFERRED`）。
+3. **截止窗口裁定**：以 `handoff_cutoff_ts` 表示排队触达结清时刻，`send_window=[start, end)` 表示当天补量发送窗口。结清与窗口起点之间须留足 `min_handoff_lead_seconds` 余量。若「立即改版落空触达」且「等待结清错过窗口」二者同时成立，抛出 `BORROW_SCOPE_WINDOW_CONFLICT`（HTTP 409），不产生任何分配变更。
+4. **迟到旧版本重放隔离**：申请携带的 `requested_base_version` 与当前 `plan_version` 不一致时，记录为 `STALE_REPLAY_IGNORED` 且**绝不改写**已生效的新排槽。
+5. **同申请幂等**：以 `application_id` + 规范化请求摘要去重；相同摘要重试直接回读已存回执，`idempotent_replay=true`，不重复划拨、不新增 `borrow_applications` 行、不新增 `borrow_replay_log` 事件。
+6. **延迟借用的落地**：`EFFECTIVE_DEFERRED` 仅记录意图（`DEFERRED_PENDING`）；送达结清后由 `activate_due_handoffs` 在窗口内落地为一次版本前进的转移（`DEFERRED_ACTIVATED`），若窗口已过则置 `DEFERRED_EXPIRED` 且不触碰排槽。
+
+新增存储表：`borrow_applications`（申请与回执快照）、`borrow_replay_log`（处置流水，含 `APPLIED` / `UNCHANGED_REPLAY` / `STALE_REPLAY_IGNORED` / `DEFERRED_*`）。回读接口 `GET /api/v1/borrow/readback` 始终返回 `still_effective` 与当前 `plan_version`，供新版本读取方判定该借用在当前排槽中是否仍然生效。
+
 
 ## 2. 核心数学公式与数值容限
 
@@ -81,6 +97,11 @@ $$
 | `MUTEX_SLOT_OVERLAP` (HTTP 409) | M2 | 严格模式下检出半开区间重叠或侵入 Holdout |
 | `HOLDOUT_BAND_VIOLATION` (HTTP 400) | M1/M3 | 实验段侵犯 Holdout 或策略参数非法 |
 | `INVALID_FREEZE_TRANSITION` (HTTP 409) | M6 | 非法熔断状态跳转或试图对 `PASS` 实验强行冻结 |
+| `BORROW_VALIDATION_ERROR` (HTTP 400) | M8 | 借用申请字段非法、借出/借入方不存在或 donor 段不在借出方区间内 |
+| `BORROW_VERSION_CONFLICT` (HTTP 409) | M8 | 借用申请基线版本滞后于当前排槽版本 |
+| `BORROW_IDEMPOTENCY_CONFLICT` (HTTP 409) | M8 | 同一 `application_id` 复用了不同请求摘要 |
+| `BORROW_SCOPE_WINDOW_CONFLICT` (HTTP 409) | M8 | 立即改版会落空排队触达且延迟结清会错过发送窗口，无安全生效方式 |
+| `BORROW_INVARIANT_VIOLATION` (HTTP 409) | M8 | 转移后借出/借入区间重叠、借出方被清空或申请导致去向重复归属 |
 
 ## 4. 存储表结构与原子导出
 

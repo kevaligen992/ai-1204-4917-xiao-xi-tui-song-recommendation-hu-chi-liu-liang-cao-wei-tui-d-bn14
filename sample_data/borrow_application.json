@@ -1,0 +1,26 @@
+{
+  "domain_id": "push_global_mutex_v1",
+  "application_id": "BRW-2026-12-06-0001",
+  "requested_base_version": 1,
+  "lender_experiment_id": "exp_silent_winback_aggressive",
+  "borrower_experiment_id": "exp_recall_fresh_rank",
+  "lender_low": 3083,
+  "lender_high": 5250,
+  "donor_low": 3083,
+  "donor_high": 3833,
+  "handoff_cutoff_ts": 1733314000.0,
+  "send_window": {
+    "window_start_ts": 1733311000.0,
+    "window_end_ts": 1733322000.0
+  },
+  "backlog": {
+    "legacy_pending_deliveries": 1200,
+    "reassignable_legacy_deliveries": 1200
+  },
+  "constraints": {
+    "min_handoff_lead_seconds": 0,
+    "allow_legacy_reassign": true
+  },
+  "as_of_ts": 1733310000.0,
+  "activate_as_of_ts": 1733314000.0
+}
